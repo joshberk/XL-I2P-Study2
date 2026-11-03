@@ -44,6 +44,12 @@ def test_restart_recovery_leaves_no_stuck_rows(db_session, fake_i2p):
 
     # Then the normal loop resumes on the recovered site.
     asyncio.run(verify_batch(s, 10, epoch))
+    # The scheduler's cross-layer pass validates the recovered, reachable
+    # site before it becomes crawl-eligible; simulate that here.
+    recovered = s.scalar(select(Site).where(Site.host == "killed.i2p"))
+    recovered.is_cross_layer = True
+    recovered.cross_layer_validated_at = now()
+    s.commit()
     asyncio.run(crawl_batch(s, 10, epoch))
     s.expire_all()
 

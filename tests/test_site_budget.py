@@ -17,7 +17,7 @@ import xl_i2p.crawler as crawler_mod
 from xl_i2p.config import Settings
 from xl_i2p.crawler import crawl_batch
 from xl_i2p.epochs import open_epoch
-from xl_i2p.models import CrawlAttempt
+from xl_i2p.models import CrawlAttempt, Site, now
 from xl_i2p.seeds import upsert_site
 from xl_i2p.states import AttemptType, ErrorType, SiteState
 from xl_i2p.verifier import verify_batch
@@ -87,6 +87,12 @@ def test_site_budget_truncates_slow_site(db_session, monkeypatch):
     epoch = open_epoch(s, "budget")
     asyncio.run(verify_batch(s, 10, epoch))
     s.expire_all()
+    # The scheduler's cross-layer pass validates the reachable site before
+    # it becomes crawl-eligible; simulate that here.
+    slowed = s.scalar(select(Site).where(Site.host == "slowsite.i2p"))
+    slowed.is_cross_layer = True
+    slowed.cross_layer_validated_at = now()
+    s.commit()
 
     result = asyncio.run(crawl_batch(s, 10, epoch))
     s.expire_all()

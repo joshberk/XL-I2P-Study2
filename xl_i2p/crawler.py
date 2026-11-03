@@ -48,6 +48,17 @@ def select_sites_for_crawling(
         select(Site)
         .where(
             Site.state.in_([SiteState.REACHABLE.value, SiteState.RETRY_READY.value]),
+            # Crawl only destinations with a validated network-layer
+            # association. The proxy can only resolve destinations the
+            # network layer knows; unvalidated RETRY_READY sites fail
+            # ~100% I2P_DEST_NOT_FOUND (epoch 2026-Q4-02 collapse: the
+            # rollover retry reset flooded this selection with ~19.5k
+            # never-validated sites, 0 of which had ever been reached).
+            # Verify + the cross-layer pass are what validate a site;
+            # once validated it becomes eligible here, so unvalidated
+            # sites are deferred until validated, not dropped.
+            Site.is_cross_layer.is_(True),
+            Site.cross_layer_validated_at.is_not(None),
             or_(Site.next_retry_at.is_(None), Site.next_retry_at <= now()),
             # A REACHABLE site already crawled this epoch is done for the epoch.
             or_(

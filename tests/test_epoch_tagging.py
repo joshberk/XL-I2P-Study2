@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 
 from xl_i2p.epochs import close_epoch, open_epoch
 from xl_i2p.crawler import crawl_batch
-from xl_i2p.models import CrawlAttempt, Link, Page, Site
+from xl_i2p.models import CrawlAttempt, Link, Page, Site, now
 from xl_i2p.seeds import record_seed_event, upsert_site
 from xl_i2p.states import SiteState
 from xl_i2p.verifier import verify_batch
@@ -16,6 +16,15 @@ from xl_i2p.verifier import verify_batch
 
 def _seed(session, host="epochtest.i2p"):
     upsert_site(session, host, source="test", state_if_new=SiteState.NEW.value)
+    session.commit()
+
+
+def _validate(session, host="epochtest.i2p"):
+    """Simulate the scheduler's cross-layer pass: a reachable site is
+    validated against the network layer before it becomes crawl-eligible."""
+    site = session.scalar(select(Site).where(Site.host == host))
+    site.is_cross_layer = True
+    site.cross_layer_validated_at = now()
     session.commit()
 
 
@@ -29,6 +38,7 @@ def test_verify_and_crawl_tag_everything_with_epoch(db_session, fake_i2p):
     assert verify_result["reachable"] == 1
     site = s.scalar(select(Site).where(Site.host == "epochtest.i2p"))
     assert site.state == SiteState.REACHABLE.value
+    _validate(s)
 
     crawl_result = asyncio.run(crawl_batch(s, 10, epoch))
     s.expire_all()
@@ -51,6 +61,7 @@ def test_second_epoch_reprobes_and_recrawls_cohort(db_session, fake_i2p):
     _seed(s)
     e1 = open_epoch(s, "e1")
     asyncio.run(verify_batch(s, 10, e1))
+    _validate(s)
     asyncio.run(crawl_batch(s, 10, e1))
     pages_e1 = s.scalar(select(func.count()).select_from(Page).where(Page.epoch_id == e1.id))
     assert pages_e1 > 0
@@ -94,6 +105,7 @@ def test_page_cap_is_strict(db_session, fake_i2p_many_links):
     epoch = open_epoch(s, "e1")
     asyncio.run(verify_batch(s, 10, epoch))
     s.expire_all()
+    _validate(s, "manylinks.i2p")
     result = asyncio.run(crawl_batch(s, 10, epoch))
     s.expire_all()
     assert result["pages_fetched"] <= settings.max_pages_per_site
@@ -107,6 +119,7 @@ def test_seed_events_carry_epoch(db_session, fake_i2p):
     _seed(s)
     epoch = open_epoch(s, "e1")
     asyncio.run(verify_batch(s, 10, epoch))
+    _validate(s)
     asyncio.run(crawl_batch(s, 10, epoch))
     s.expire_all()
     events = list(s.scalars(select(SeedEvent)))
