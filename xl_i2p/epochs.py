@@ -121,49 +121,59 @@ def rollover_if_due(session: Session, *, strict: bool = True) -> Epoch | None:
     """
     if not settings.epoch_auto_rollover:
         return get_open_epoch(session)
-    current = get_open_epoch(session)
-    if current is None:
-        return None
-    age_days = (now() - current.started_at).total_seconds() / 86400
-    if age_days < settings.epoch_duration_days:
-        return current
-    logger.info(
-        "epoch '%s' reached %.1f days (limit %d); rolling over",
-        current.label,
-        age_days,
-        settings.epoch_duration_days,
-    )
-    # Atomic close+open in a single transaction. The old two-commit sequence
-    # could crash in between, leaving no open epoch: the crawler then waits
-    # forever ("no open epoch") and the timer sees nothing to roll.
+    # The whole body - both the reads that decide whether a rollover is due
+    # and the close+open commit - runs inside one guard. A transient
+    # OperationalError anywhere here (not only at the commit) must be swallowed
+    # in non-strict mode, or the documented "a transient lock wait must not
+    # abort the cycle / stop startup" guarantee would not hold for a lock wait
+    # on the reads. ``current`` is captured so the handler can return the
+    # still-open epoch without re-reading an instance expired by the rollback.
+    current: Epoch | None = None
     try:
+        current = get_open_epoch(session)
+        if current is None:
+            return None
+        age_days = (now() - current.started_at).total_seconds() / 86400
+        if age_days < settings.epoch_duration_days:
+            return current
+        logger.info(
+            "epoch '%s' reached %.1f days (limit %d); rolling over",
+            current.label,
+            age_days,
+            settings.epoch_duration_days,
+        )
+        # Atomic close+open in a single transaction. The old two-commit
+        # sequence could crash in between, leaving no open epoch: the crawler
+        # then waits forever ("no open epoch") and the timer sees nothing to roll.
         close_epoch(session, current.label, _commit=False)
         new_epoch = open_epoch(session, _next_label(current.label),
                                note=f"auto-rollover from '{current.label}'",
                                _commit=False)
         session.commit()
+        return new_epoch
     except (EpochError, IntegrityError):
         session.rollback()
         # Lost a race with another rollover actor (duplicate label), or the
         # epoch vanished; return whatever is open.
         logger.info("rollover race detected; using the epoch opened by the winner")
-        new_epoch = get_open_epoch(session)
-        if new_epoch is None:
+        winner = get_open_epoch(session)
+        if winner is None:
             raise EpochError("rollover race left no open epoch")
+        return winner
     except OperationalError as exc:
         # Transient database contention (lock wait timeout 1205, deadlock
-        # 1213) while committing the close+open: the epoch stays open and
-        # the rollover is retried by the next scheduler cycle and the next
-        # timer run. This must not abort the caller's cycle - Dec 3-8, 2026,
-        # an uncaught 1205 here aborted every scheduler cycle before any
-        # crawl work ran, while the process looked alive.
+        # 1213) during the rollover reads or the close+open commit: the epoch
+        # stays open and the rollover is retried by the next scheduler cycle
+        # and the next timer run. This must not abort the caller's cycle -
+        # Dec 3-8, 2026, an uncaught 1205 here aborted every scheduler cycle
+        # before any crawl work ran, while the process looked alive. The
+        # exception is logged without touching ``current`` (expired by the
+        # rollback); ``current`` is None only if the opening read itself failed.
         session.rollback()
         logger.warning(
-            "rollover of epoch '%s' hit transient database error; "
-            "keeping the epoch open (%s)",
-            current.label, exc,
+            "rollover hit transient database error; keeping the current "
+            "epoch open (%s)", exc,
         )
         if strict:
             raise
         return current
-    return new_epoch

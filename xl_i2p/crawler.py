@@ -113,6 +113,13 @@ def page_is_html(result: FetchResult) -> bool:
 # and keeps the graph edge; two distinct URLs sharing a 2048-char prefix
 # would collide into one row, which is negligible for measurement.
 MAX_STORED_URL_LEN = 2048  # Link.target_url, Page.url, Page.normalized_url
+# Sibling column widths on the same write paths. A URL guard alone is not
+# enough: the host parsed from an over-long link (Site.host, Link.target_host,
+# SeedEvent.host) and the response content-type (Page.content_type) are also
+# written here, and a value longer than its column raises the same DataError
+# 1406 -> PendingRollbackError that aborts the whole site crawl.
+MAX_STORED_HOST_LEN = 255          # Site.host, Link.target_host, SeedEvent.host
+MAX_STORED_CONTENT_TYPE_LEN = 255  # Page.content_type
 
 
 def _fit_url(url: str) -> str:
@@ -143,7 +150,12 @@ def save_page_result(
         session.add(page)
         session.flush()
     page.http_status = result.status_code
-    page.content_type = result.content_type
+    # Content-Type is an attacker-controlled response header; cap it to the
+    # column width so a pathological value cannot raise DataError 1406.
+    page.content_type = (
+        result.content_type[:MAX_STORED_CONTENT_TYPE_LEN]
+        if result.content_type else None
+    )
     page.content_length = len(result.content) if result.content is not None else None
     page.response_time_ms = result.elapsed_ms
     page.error_type = result.error_type
@@ -161,11 +173,22 @@ def save_link(
     anchor_text: str | None,
     epoch_id: int | None,
 ) -> None:
-    # Truncate before the seed event and the dedupe lookup (see _fit_url):
-    # the stored target_url is the truncated one, so dedupe must compare
-    # truncated-to-truncated. The seed event already truncates its own
-    # source_detail to 2048 (seeds.py); the anchor text is already capped
-    # at 512 by the parser (parser.py), so only the URL needs guarding here.
+    # Guard the host first. Unlike a URL, an over-long host cannot be
+    # truncated: the truncated string would be a fabricated eepsite identity
+    # that collides on uq_sites_host and corrupts the link graph. A host that
+    # does not fit its column is not a storable destination, so drop the edge
+    # (an over-long host is malformed link junk, not a reachable eepsite).
+    if len(target_host) > MAX_STORED_HOST_LEN:
+        logger.warning(
+            "skipping link with over-long host (%d chars > %d); not a "
+            "storable eepsite identity", len(target_host), MAX_STORED_HOST_LEN,
+        )
+        return
+    # Truncate the URL before the seed event and the dedupe lookup (see
+    # _fit_url): the stored target_url is the truncated one, so dedupe must
+    # compare truncated-to-truncated. The seed event already truncates its own
+    # source_detail to 2048 (seeds.py); the anchor text is already capped at
+    # 512 by the parser (parser.py).
     target_url = _fit_url(target_url)
     target = upsert_site(session, target_host, source="crawl_discovery",
                          state_if_new=SiteState.DISCOVERED.value)

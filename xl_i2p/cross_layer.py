@@ -406,9 +406,12 @@ def persist_cross_layer_result(session: Session, result: CrossLayerResult, sourc
         canonical_b32=result.canonical_b32,
         lookup_method=result.lookup_method,
         leaseset_found=result.leaseset_found,
-        leaseset_hash=result.leaseset_hash,
+        # leaseset_hash / routing_key come from unbounded console regexes
+        # ({20,} with no upper bound); cap to the column width (512) so a
+        # pathological console page cannot raise DataError 1406 in this pass.
+        leaseset_hash=result.leaseset_hash[:512] if result.leaseset_hash else None,
         leaseset_type=result.leaseset_type,
-        routing_key=result.routing_key,
+        routing_key=result.routing_key[:512] if result.routing_key else None,
         published=result.published,
         expires=result.expires,
         gateway_count=result.gateway_count,

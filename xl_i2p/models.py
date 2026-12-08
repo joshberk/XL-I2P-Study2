@@ -131,6 +131,13 @@ class CrawlAttempt(Base):
         Index("ix_attempts_site_type_started", "site_id", "attempt_type", "started_at"),
         Index("ix_attempts_epoch", "epoch_id"),
         Index("ix_attempts_status", "status"),
+        # Authorized Nov 29, 2026, built ~Nov 30: backs the dashboard's
+        # per-epoch DISTINCT/COUNT scans on crawl_attempts (721k rows). It
+        # was created directly on the live DB but never recorded here, so a
+        # rebuild from models.py / schema.sql silently omitted it and
+        # reintroduced the scan. Declared here so db_init reproduces it.
+        Index("idx_crawl_attempts_epoch_status_type_site",
+              "epoch_id", "status", "attempt_type", "site_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -191,6 +198,12 @@ class NetworkObservation(Base):
     __table_args__ = (
         Index("ix_network_obs_host_source_seen", "host", "source_type", "observed_at"),
         Index("ix_network_obs_epoch", "epoch_id"),
+        # Authorized Nov 29, 2026, built Dec 8: backs the ingest dedupe
+        # "SELECT 1" checks on network_observations (1.77M rows) keyed by
+        # (router_hash, source_type, observed_at). Built directly on the
+        # live DB but never recorded here; declared so db_init reproduces it.
+        Index("idx_netobs_hash_source_observed",
+              "router_hash", "source_type", "observed_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

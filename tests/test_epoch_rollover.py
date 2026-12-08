@@ -157,6 +157,43 @@ def test_rollover_lock_wait_raises_when_strict(db_session, auto_settings, monkey
     assert get_open_epoch(s).id == old.id
 
 
+def test_rollover_read_side_lock_wait_non_strict(db_session, auto_settings, monkeypatch):
+    """A lock wait on the rollover READ (not just the commit) must also be
+    swallowed in non-strict mode. Before the reads were moved inside the
+    guard, strict=False only protected the commit."""
+    s = db_session
+    old = open_epoch(s, "e1")
+    _backdate(s, old, 40)
+
+    def boom(session):
+        raise OperationalError(
+            "SELECT", None,
+            Exception("1205 Lock wait timeout exceeded; try restarting transaction"),
+        )
+
+    monkeypatch.setattr(epochs_mod, "get_open_epoch", boom)
+    # Must not raise; the opening read failed so there is no epoch to return.
+    result = rollover_if_due(s, strict=False)
+    assert result is None
+
+
+def test_rollover_read_side_lock_wait_strict_raises(db_session, auto_settings, monkeypatch):
+    """Strict mode (systemd timer) still surfaces a read-side lock wait."""
+    s = db_session
+    old = open_epoch(s, "e1")
+    _backdate(s, old, 40)
+
+    def boom(session):
+        raise OperationalError(
+            "SELECT", None,
+            Exception("1205 Lock wait timeout exceeded; try restarting transaction"),
+        )
+
+    monkeypatch.setattr(epochs_mod, "get_open_epoch", boom)
+    with pytest.raises(OperationalError):
+        rollover_if_due(s)  # strict=True default
+
+
 def test_rollover_disabled_is_noop(db_session, monkeypatch):
     s = db_session
     off = dataclasses.replace(
