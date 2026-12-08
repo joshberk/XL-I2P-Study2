@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 
 import xl_i2p.epochs as epochs_mod
 from xl_i2p.config import Settings
@@ -106,6 +107,53 @@ def test_rollover_is_atomic_when_open_fails(db_session, auto_settings, monkeypat
         select(func.count()).select_from(Epoch)
         .where(Epoch.status == EpochStatus.OPEN.value))
     assert open_count == 1
+    assert get_open_epoch(s).id == old.id
+
+
+def test_rollover_lock_wait_keeps_epoch_open_non_strict(
+    db_session, auto_settings, monkeypatch
+):
+    """A lock wait timeout on the rollover commit must not kill the cycle:
+    non-strict mode keeps the old epoch open for a retry next cycle."""
+    s = db_session
+    old = open_epoch(s, "e1")
+    _backdate(s, old, 40)
+
+    def boom(*a, **k):
+        raise OperationalError(
+            "COMMIT", None,
+            Exception("1205 Lock wait timeout exceeded; try restarting transaction"),
+        )
+
+    monkeypatch.setattr(s, "commit", boom)
+    result = rollover_if_due(s, strict=False)
+    assert result.id == old.id
+    assert result.label == "e1"
+    s.expire_all()
+    assert get_open_epoch(s).id == old.id
+    open_count = s.scalar(
+        select(func.count()).select_from(Epoch)
+        .where(Epoch.status == EpochStatus.OPEN.value))
+    assert open_count == 1
+
+
+def test_rollover_lock_wait_raises_when_strict(db_session, auto_settings, monkeypatch):
+    """Strict mode (systemd timer) still fails loudly on a lock wait, so a
+    missed rollover stays visible instead of reading as "not due"."""
+    s = db_session
+    old = open_epoch(s, "e1")
+    _backdate(s, old, 40)
+
+    def boom(*a, **k):
+        raise OperationalError(
+            "COMMIT", None,
+            Exception("1205 Lock wait timeout exceeded; try restarting transaction"),
+        )
+
+    monkeypatch.setattr(s, "commit", boom)
+    with pytest.raises(OperationalError):
+        rollover_if_due(s)  # strict=True is the default
+    s.expire_all()
     assert get_open_epoch(s).id == old.id
 
 

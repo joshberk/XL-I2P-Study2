@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from .config import settings
@@ -105,13 +105,19 @@ def _next_label(label: str) -> str:
     return f"{label}-02"
 
 
-def rollover_if_due(session: Session) -> Epoch | None:
+def rollover_if_due(session: Session, *, strict: bool = True) -> Epoch | None:
     """Close the open epoch and open the next one if it reached its max age.
 
     Returns the newly opened epoch, the still-current open epoch if no
     rollover was due, or None if no epoch is open. Idempotent and safe to
     call from both the systemd rollover timer and the crawler loop: if two
     actors race, the loser sees the freshly opened epoch and returns it.
+    ``strict`` controls what happens on a transient database error
+    (OperationalError, e.g. lock wait timeout) during the commit: when
+    True (default, used by the systemd timer) the error is re-raised so
+    a missed rollover stays visible as a failed service run; when False
+    (used by the crawler backstop and at startup) the still-open epoch
+    is returned so the cycle carries on and retries next cycle.
     """
     if not settings.epoch_auto_rollover:
         return get_open_epoch(session)
@@ -144,4 +150,20 @@ def rollover_if_due(session: Session) -> Epoch | None:
         new_epoch = get_open_epoch(session)
         if new_epoch is None:
             raise EpochError("rollover race left no open epoch")
+    except OperationalError as exc:
+        # Transient database contention (lock wait timeout 1205, deadlock
+        # 1213) while committing the close+open: the epoch stays open and
+        # the rollover is retried by the next scheduler cycle and the next
+        # timer run. This must not abort the caller's cycle - Dec 3-8, 2026,
+        # an uncaught 1205 here aborted every scheduler cycle before any
+        # crawl work ran, while the process looked alive.
+        session.rollback()
+        logger.warning(
+            "rollover of epoch '%s' hit transient database error; "
+            "keeping the epoch open (%s)",
+            current.label, exc,
+        )
+        if strict:
+            raise
+        return current
     return new_epoch

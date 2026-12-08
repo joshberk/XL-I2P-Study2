@@ -216,7 +216,20 @@ async def run_loop(
                 with SessionLocal() as session:
                     # Backstop: roll the epoch here too, in case the systemd
                     # rollover timer is down. Idempotent; the timer normally wins.
-                    rollover_if_due(session)
+                    # Non-strict: a transient rollover failure (e.g. lock wait
+                    # timeout) must never skip a cycle - the epoch stays open
+                    # and the rollover retries next cycle. The wrapper is
+                    # belt-and-braces for any other backstop failure; the
+                    # rollback keeps the session usable for the resolve below.
+                    try:
+                        rollover_if_due(session, strict=False)
+                    except Exception:
+                        session.rollback()
+                        logger.warning(
+                            "epoch rollover backstop failed; continuing "
+                            "with the current epoch",
+                            exc_info=True,
+                        )
                     epoch = resolve_running_epoch(session, epoch_id)
                     if epoch is not None:
                         epoch_label, epoch_id = epoch.label, epoch.id

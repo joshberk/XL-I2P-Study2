@@ -368,7 +368,11 @@ def run(
         # A restart after long downtime must not resume a stale epoch: roll
         # it if it reached EPOCH_DURATION_DAYS while the crawler was down.
         from .epochs import rollover_if_due
-        rollover_if_due(session)
+        # Non-strict: a transient lock wait at startup must not stop the
+        # crawler from starting - the loop backstop retries the rollover
+        # on the next cycle. The systemd timer keeps the strict default
+        # so a missed rollover still fails loudly there.
+        rollover_if_due(session, strict=False)
         epoch = _resolve_epoch(session, epoch_label, resume=resume or not epoch_label)
     console.print(f"Janitor: {janitor_counts}")
     console.print(f"Running under epoch '{epoch.label}' (id={epoch.id}).")

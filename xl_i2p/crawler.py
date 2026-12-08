@@ -102,15 +102,43 @@ def page_is_html(result: FetchResult) -> bool:
     return is_parseable_content_type(result.content_type)
 
 
+# Column widths (xl_i2p/models.py, schema.sql): Link.target_url, Page.url
+# and Page.normalized_url are String(2048). A longer URL raises DataError
+# 1406 at flush and poisons the session (PendingRollbackError), which used
+# to kill the whole site crawl - Dec 8, 2026, cycle 5769: a >1,857-char
+# .b32.i2p URL did exactly that (19 errors in the cycle). Over-long URLs
+# are truncated here, at the write boundary, before any dedupe lookup or
+# insert. Truncation (not skip) follows the existing convention in
+# seeds.py (source_detail[:2048]) and cross_layer.py (input_value[:2048])
+# and keeps the graph edge; two distinct URLs sharing a 2048-char prefix
+# would collide into one row, which is negligible for measurement.
+MAX_STORED_URL_LEN = 2048  # Link.target_url, Page.url, Page.normalized_url
+
+
+def _fit_url(url: str) -> str:
+    """Truncate a URL to its column width; log when truncation bites."""
+    if len(url) > MAX_STORED_URL_LEN:
+        logger.warning(
+            "truncating over-long URL (%d chars) to %d; original value lost",
+            len(url), MAX_STORED_URL_LEN,
+        )
+        return url[:MAX_STORED_URL_LEN]
+    return url
+
+
 def save_page_result(
     session: Session, site: Site, result: FetchResult, depth: int, epoch_id: int | None
 ) -> Page:
-    normalized = normalize_url(result.url)
+    # Truncate before the dedupe lookup: the stored value is the truncated
+    # one, so the lookup must compare truncated-to-truncated, or a re-fetch
+    # of the same over-long URL would miss the dedupe and hit the unique
+    # constraint instead.
+    normalized = _fit_url(normalize_url(result.url))
     page = session.scalar(
         select(Page).where(Page.normalized_url == normalized, Page.epoch_id == epoch_id)
     )
     if not page:
-        page = Page(site_id=site.id, epoch_id=epoch_id, url=result.url,
+        page = Page(site_id=site.id, epoch_id=epoch_id, url=_fit_url(result.url),
                     normalized_url=normalized, depth=depth)
         session.add(page)
         session.flush()
@@ -133,6 +161,12 @@ def save_link(
     anchor_text: str | None,
     epoch_id: int | None,
 ) -> None:
+    # Truncate before the seed event and the dedupe lookup (see _fit_url):
+    # the stored target_url is the truncated one, so dedupe must compare
+    # truncated-to-truncated. The seed event already truncates its own
+    # source_detail to 2048 (seeds.py); the anchor text is already capped
+    # at 512 by the parser (parser.py), so only the URL needs guarding here.
+    target_url = _fit_url(target_url)
     target = upsert_site(session, target_host, source="crawl_discovery",
                          state_if_new=SiteState.DISCOVERED.value)
     record_seed_event(
