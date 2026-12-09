@@ -204,6 +204,11 @@ class NetworkObservation(Base):
         # live DB but never recorded here; declared so db_init reproduces it.
         Index("idx_netobs_hash_source_observed",
               "router_hash", "source_type", "observed_at"),
+        # F6 (reviewer finding), built Dec 9, 2026 in a maintenance window:
+        # backs the dashboard's cumulative GROUP BY source_type on
+        # network_observations (2.77M rows), which full-scanned on every
+        # dashboard load and /api/stats call. Declared so db_init reproduces it.
+        Index("idx_netobs_source_type", "source_type"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

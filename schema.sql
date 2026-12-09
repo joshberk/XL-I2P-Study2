@@ -218,6 +218,7 @@ ALTER TABLE cross_layer_observations ADD INDEX IF NOT EXISTS ix_cross_layer_obse
 ALTER TABLE cross_layer_observations ADD INDEX IF NOT EXISTS ix_cross_layer_observations_site_id (site_id);
 ALTER TABLE cross_layer_observations ADD INDEX IF NOT EXISTS ix_cross_layer_site_method_seen (site_id, lookup_method, observed_at);
 ALTER TABLE network_observations ADD INDEX IF NOT EXISTS idx_netobs_hash_source_observed (router_hash, source_type, observed_at);
+ALTER TABLE network_observations ADD INDEX IF NOT EXISTS idx_netobs_source_type (source_type);
 ALTER TABLE network_observations ADD INDEX IF NOT EXISTS ix_network_obs_epoch (epoch_id);
 ALTER TABLE network_observations ADD INDEX IF NOT EXISTS ix_network_obs_host_source_seen (host, source_type, observed_at);
 ALTER TABLE network_observations ADD INDEX IF NOT EXISTS ix_network_observations_epoch_id (epoch_id);

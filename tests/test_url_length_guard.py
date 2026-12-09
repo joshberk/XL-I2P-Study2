@@ -138,8 +138,10 @@ def test_save_page_result_truncates_overlong_content_type(db_session):
 
 def test_manual_indexes_declared_in_models():
     """F3: the two authorized live indexes must be declared in the models so
-    db_init / a schema rebuild reproduces them."""
+    db_init / a schema rebuild reproduces them. F6: the source_type index
+    built live on Dec 9, 2026 must be declared too."""
     ca = {i.name for i in CrawlAttempt.__table__.indexes}
     no = {i.name for i in NetworkObservation.__table__.indexes}
     assert "idx_crawl_attempts_epoch_status_type_site" in ca
     assert "idx_netobs_hash_source_observed" in no
+    assert "idx_netobs_source_type" in no
