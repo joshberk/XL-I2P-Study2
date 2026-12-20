@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Iterable
 
 from sqlalchemy import select
+from sqlalchemy.dialects import mysql, sqlite
 from sqlalchemy.orm import Session
 
 from .models import NetworkObservation, SeedEvent, Site, now
@@ -24,6 +25,31 @@ from .utils import base_url_for_host, extract_i2p_host, site_type_for_host
 FLOODFILL_SOURCE_TYPE = "vps_floodfill_netdb"
 
 
+def _upsert_stmt(session: Session, model, values: dict, conflict_cols: list[str],
+                 updates: dict):
+    """Atomic INSERT ... ON DUPLICATE KEY / ON CONFLICT DO UPDATE.
+
+    crawl_batch runs concurrent site crawls in separate sessions, each
+    committing only at the end of its site. A SELECT-then-INSERT upsert
+    races there: two crawls discovering the same new host both miss the
+    SELECT (the other's insert is uncommitted), both INSERT, and the loser
+    gets IntegrityError 1062 on the unique key, poisoning its session
+    (PendingRollbackError) and losing the whole site crawl. Observed live
+    2026-12-18 and 2026-12-19 (duplicate '81chan.i2p' on uq_sites_host).
+    The dialect upsert makes the database arbitrate instead.
+    Returns None on dialects without an upsert form; callers fall back to
+    SELECT-then-INSERT.
+    """
+    dialect = session.bind.dialect.name if session.bind is not None else ""
+    if dialect == "mysql":
+        stmt = mysql.insert(model).values(**values)
+        return stmt.on_duplicate_key_update(**updates)
+    if dialect == "sqlite":
+        stmt = sqlite.insert(model).values(**values)
+        return stmt.on_conflict_do_update(index_elements=conflict_cols, set_=updates)
+    return None
+
+
 def upsert_site(
     session: Session,
     host: str,
@@ -33,18 +59,17 @@ def upsert_site(
     discovery_method: str | None = None,
     is_cross_layer: bool = False,
 ) -> Site:
-    existing = session.scalar(select(Site).where(Site.host == host))
-    if existing:
-        if network_source:
-            existing.network_source = network_source
-            existing.last_network_observed_at = now()
-        if discovery_method:
-            existing.discovery_method = discovery_method
-        if is_cross_layer:
-            existing.is_cross_layer = True
-            existing.cross_layer_validated_at = now()
-        return existing
-    site = Site(
+    ts = now()
+    updates: dict = {}
+    if network_source:
+        updates["network_source"] = network_source
+        updates["last_network_observed_at"] = ts
+    if discovery_method:
+        updates["discovery_method"] = discovery_method
+    if is_cross_layer:
+        updates["is_cross_layer"] = True
+        updates["cross_layer_validated_at"] = ts
+    values = dict(
         host=host,
         base_url=base_url_for_host(host),
         site_type=site_type_for_host(host),
@@ -53,9 +78,24 @@ def upsert_site(
         network_source=network_source,
         discovery_method=discovery_method,
         is_cross_layer=is_cross_layer,
-        cross_layer_validated_at=now() if is_cross_layer else None,
-        last_network_observed_at=now() if network_source else None,
+        cross_layer_validated_at=ts if is_cross_layer else None,
+        last_network_observed_at=ts if network_source else None,
     )
+    # A no-op self-assignment keeps the upsert valid when there is nothing
+    # to update on conflict.
+    stmt = _upsert_stmt(session, Site, values, ["host"], updates or {"host": host})
+    if stmt is not None:
+        session.execute(stmt)
+        return session.scalar(
+            select(Site).where(Site.host == host)
+            .execution_options(populate_existing=True)
+        )
+    existing = session.scalar(select(Site).where(Site.host == host))
+    if existing:
+        for field, value in updates.items():
+            setattr(existing, field, value)
+        return existing
+    site = Site(**values)
     session.add(site)
     session.flush()
     return site
@@ -72,6 +112,35 @@ def record_seed_event(
 ) -> SeedEvent:
     """Upsert a discovery event: duplicates increment count instead of rows."""
     key = SeedEvent.make_key(source_detail)
+    ts = now()
+    updates: dict = {"count": SeedEvent.count + 1, "last_seen_at": ts}
+    if epoch_id is not None:
+        updates["epoch_id"] = epoch_id
+    values = dict(
+        host=host,
+        source_type=source_type,
+        source_detail=(source_detail or "")[:2048] or None,
+        source_key=key,
+        discovered_from_site_id=discovered_from_site_id,
+        discovered_from_page_id=discovered_from_page_id,
+        epoch_id=epoch_id,
+        count=1,
+        first_seen_at=ts,
+        last_seen_at=ts,
+    )
+    stmt = _upsert_stmt(
+        session, SeedEvent, values,
+        ["host", "source_type", "source_key"], updates,
+    )
+    if stmt is not None:
+        session.execute(stmt)
+        return session.scalar(
+            select(SeedEvent).where(
+                SeedEvent.host == host,
+                SeedEvent.source_type == source_type,
+                SeedEvent.source_key == key,
+            ).execution_options(populate_existing=True)
+        )
     existing = session.scalar(
         select(SeedEvent).where(
             SeedEvent.host == host,
@@ -81,20 +150,11 @@ def record_seed_event(
     )
     if existing:
         existing.count += 1
-        existing.last_seen_at = now()
+        existing.last_seen_at = ts
         if epoch_id is not None:
             existing.epoch_id = epoch_id
         return existing
-    event = SeedEvent(
-        host=host,
-        source_type=source_type,
-        source_detail=(source_detail or "")[:2048] or None,
-        source_key=key,
-        discovered_from_site_id=discovered_from_site_id,
-        discovered_from_page_id=discovered_from_page_id,
-        epoch_id=epoch_id,
-        count=1,
-    )
+    event = SeedEvent(**values)
     session.add(event)
     return event
 
