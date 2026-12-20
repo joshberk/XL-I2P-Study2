@@ -399,6 +399,11 @@ async def crawl_one_site(site_id: int, attempt_id: int, epoch_id: int | None) ->
         except Exception as exc:  # containment: never kill the batch
             logger.exception("contained error crawling site %d", site_id)
             error_type, error_message = classify_exception(exc)
+            # Roll back before touching the session again: after a failed
+            # flush/commit the session is in pending-rollback state and any
+            # query raises PendingRollbackError, masking the real error
+            # (observed live 2026-12-18/19 alongside duplicate-host 1062s).
+            session.rollback()
             try:
                 site = session.get(Site, site_id)
                 attempt = session.get(CrawlAttempt, attempt_id)
